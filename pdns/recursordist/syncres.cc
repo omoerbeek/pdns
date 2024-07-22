@@ -584,11 +584,11 @@ void SyncRes::resolveAdditionals(const DNSName& qname, QType qtype, AdditionalMo
 {
   vector<DNSRecord> addRecords;
 
-  Context context;
+  Context context(qname, qtype, addRecords);
   switch (mode) {
   case AdditionalMode::ResolveImmediately: {
     set<GetBestNSAnswer> beenthere;
-    int res = doResolve(qname, qtype, addRecords, depth, beenthere, context);
+    int res = doResolve(beenthere, context, depth);
     if (res != 0) {
       return;
     }
@@ -632,7 +632,7 @@ void SyncRes::resolveAdditionals(const DNSName& qname, QType qtype, AdditionalMo
   case AdditionalMode::ResolveDeferred: {
     const bool oldCacheOnly = setCacheOnly(true);
     set<GetBestNSAnswer> beenthere;
-    int res = doResolve(qname, qtype, addRecords, depth, beenthere, context);
+    int res = doResolve(beenthere, context, depth);
     setCacheOnly(oldCacheOnly);
     if (res == 0 && !addRecords.empty()) {
       // We're conservative here. We do not add Bogus records in any circumstance, we add Indeterminates only if no
@@ -793,8 +793,8 @@ int SyncRes::beginResolve(const DNSName& qname, const QType qtype, QClass qclass
   }
 
   set<GetBestNSAnswer> beenthere;
-  Context context;
-  int res = doResolve(qname, qtype, ret, depth, beenthere, context);
+  Context context(qname, qtype, ret);
+  int res = doResolve(beenthere, context, depth);
   d_queryValidationState = context.state;
   d_extendedError = context.extendedError;
 
@@ -1676,29 +1676,29 @@ static string resToString(int res)
   return res >= 0 ? RCode::to_s(res) : std::to_string(res);
 }
 
-int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord>& ret, unsigned int depth, set<GetBestNSAnswer>& beenthere, Context& context) // NOLINT(readability-function-cognitive-complexity)
+int SyncRes::doResolve(set<GetBestNSAnswer>& beenthere, Context& context, unsigned int depth) // NOLINT(readability-function-cognitive-complexity)
 {
   auto prefix = getPrefix(depth);
   auto luaconfsLocal = g_luaconfs.getLocal();
 
   /* Apply qname (including CNAME chain) filtering policies */
   if (d_wantsRPZ && !d_appliedPolicy.wasHit()) {
-    if (luaconfsLocal->dfe.getQueryPolicy(qname, d_discardedPolicies, d_appliedPolicy)) {
+    if (luaconfsLocal->dfe.getQueryPolicy(context.qname, d_discardedPolicies, d_appliedPolicy)) {
       mergePolicyTags(d_policyTags, d_appliedPolicy.getTags());
       bool done = false;
       int rcode = RCode::NoError;
-      handlePolicyHit(prefix, qname, qtype, ret, done, rcode, depth);
+      handlePolicyHit(prefix, context.qname, context.qtype, context.records, done, rcode, depth);
       if (done) {
         return rcode;
       }
     }
   }
 
-  initZoneCutsFromTA(qname, prefix);
+  initZoneCutsFromTA(context.qname, prefix);
 
   // In the auth or recursive forward case, it does not make sense to do qname-minimization
-  if (!getQNameMinimization() || isRecursiveForwardOrAuth(qname)) {
-    return doResolveNoQNameMinimization(qname, qtype, ret, depth, beenthere, context);
+  if (!getQNameMinimization() || isRecursiveForwardOrAuth(context.qname)) {
+    return doResolveNoQNameMinimization(beenthere, context, depth);
   }
 
   // The qname minimization algorithm is a simplified version of the one in RFC 7816 (bis).
@@ -1719,41 +1719,45 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
   DNSName child;
   prefix.append(string("QM "));
 
-  LOG(prefix << qname << ": doResolve" << endl);
+  LOG(prefix << context.qname << ": doResolve" << endl);
 
   // Look in cache only
   vector<DNSRecord> retq;
+  Context qmContext(context.qname, context.qtype, retq);
   bool old = setCacheOnly(true);
   bool fromCache = false;
   // For cache peeking, we tell doResolveNoQNameMinimization not to consider the (non-recursive) forward case.
   // Otherwise all queries in a forward domain will be forwarded, while we want to consult the cache.
-  int res = doResolveNoQNameMinimization(qname, qtype, retq, depth, beenthere, context, &fromCache, nullptr);
+  int res = doResolveNoQNameMinimization(beenthere, qmContext, depth, &fromCache, nullptr);
   setCacheOnly(old);
   if (fromCache) {
-    LOG(prefix << qname << ": Step0 Found in cache" << endl);
+    LOG(prefix << context.qname << ": Step0 Found in cache" << endl);
     if (d_appliedPolicy.d_type != DNSFilterEngine::PolicyType::None && (d_appliedPolicy.d_kind == DNSFilterEngine::PolicyKind::NXDOMAIN || d_appliedPolicy.d_kind == DNSFilterEngine::PolicyKind::NODATA)) {
-      ret.clear();
+      context.records.clear();
     }
-    ret.insert(ret.end(), retq.begin(), retq.end());
-
+    context.records.insert(context.records.end(), qmContext.records.begin(), qmContext.records.end());
+    context.state = qmContext.state;
+    if (qmContext.extendedError) {
+      context.extendedError = *qmContext.extendedError;
+    }
     return res;
   }
-  LOG(prefix << qname << ": Step0 Not cached" << endl);
+  LOG(prefix << context.qname << ": Step0 Not cached" << endl);
 
-  const unsigned int qnamelen = qname.countLabels();
+  const unsigned int qnamelen = context.qname.countLabels();
 
-  DNSName fwdomain(qname);
+  DNSName fwdomain(context.qname);
   const bool forwarded = getBestAuthZone(&fwdomain) != t_sstorage.domainmap->end();
   if (forwarded) {
-    LOG(prefix << qname << ": Step0 qname is in a forwarded domain " << fwdomain << endl);
+    LOG(prefix << context.qname << ": Step0 qname is in a forwarded domain " << fwdomain << endl);
   }
 
   for (unsigned int i = 0; i <= qnamelen; i++) {
 
     // Step 1
     vector<DNSRecord> bestns;
-    DNSName nsdomain(qname);
-    if (qtype == QType::DS) {
+    DNSName nsdomain(context.qname);
+    if (context.qtype == QType::DS) {
       nsdomain.chopOff();
     }
     // the two retries allow getBestNSFromCache&co to reprime the root
@@ -1761,7 +1765,7 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
     for (int tries = 0; tries < 2 && bestns.empty(); ++tries) {
       bool flawedNSSet = false;
       set<GetBestNSAnswer> beenthereIgnored;
-      getBestNSFromCache(nsdomain, qtype, bestns, &flawedNSSet, depth, prefix, beenthereIgnored, boost::make_optional(forwarded, fwdomain));
+      getBestNSFromCache(nsdomain, context.qtype, bestns, &flawedNSSet, depth, prefix, beenthereIgnored, boost::make_optional(forwarded, fwdomain));
       if (forwarded) {
         break;
       }
@@ -1770,16 +1774,16 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
     if (bestns.empty()) {
       if (!forwarded) {
         // Something terrible is wrong
-        LOG(prefix << qname << ": Step1 No ancestor found return ServFail" << endl);
+        LOG(prefix << context.qname << ": Step1 No ancestor found return ServFail" << endl);
         return RCode::ServFail;
       }
       child = fwdomain;
     }
     else {
-      LOG(prefix << qname << ": Step1 Ancestor from cache is " << bestns[0].d_name << endl);
+      LOG(prefix << context.qname << ": Step1 Ancestor from cache is " << bestns[0].d_name << endl);
       if (forwarded) {
         child = bestns[0].d_name.isPartOf(fwdomain) ? bestns[0].d_name : fwdomain;
-        LOG(prefix << qname << ": Step1 Final Ancestor (using forwarding info) is " << child << endl);
+        LOG(prefix << context.qname << ": Step1 Final Ancestor (using forwarding info) is " << child << endl);
       }
       else {
         child = bestns[0].d_name;
@@ -1791,12 +1795,12 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
       unsigned int targetlen = qmStepLen(labels, qnamelen, i);
 
       while (labels < targetlen) {
-        child.prependRawLabel(qname.getRawLabel(qnamelen - labels - 1));
+        child.prependRawLabel(context.qname.getRawLabel(qnamelen - labels - 1));
         labels++;
       }
       // rfc9156 section-2.3, append labels if they start with an underscore
       while (labels < qnamelen) {
-        auto prependLabel = qname.getRawLabel(qnamelen - labels - 1);
+        auto prependLabel = context.qname.getRawLabel(qnamelen - labels - 1);
         if (prependLabel.at(0) != '_') {
           break;
         }
@@ -1804,13 +1808,13 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
         labels++;
       }
 
-      LOG(prefix << qname << ": Step2 New child " << child << endl);
+      LOG(prefix << context.qname << ": Step2 New child " << child << endl);
 
       // Step 3 resolve
-      if (child == qname) {
-        LOG(prefix << qname << ": Step3 Going to do final resolve" << endl);
-        res = doResolveNoQNameMinimization(qname, qtype, ret, depth, beenthere, context);
-        LOG(prefix << qname << ": Step3 Final resolve: " << resToString(res) << "/" << ret.size() << endl);
+      if (child == context.qname) {
+        LOG(prefix << context.qname << ": Step3 Going to do final resolve" << endl);
+        res = doResolveNoQNameMinimization(beenthere, context, depth + 1);
+        LOG(prefix << context.qname << ": Step3 Final resolve: " << resToString(res) << "/" << context.records.size() << endl);
         return res;
       }
 
@@ -1824,34 +1828,35 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
         }
       }
       if (qmLoopDetected) {
-        LOG(prefix << qname << ": Step4 loop detected as visited this child name already, fallback to no QM" << endl);
-        res = doResolveNoQNameMinimization(qname, qtype, ret, depth, beenthere, context);
-        LOG(prefix << qname << ": Step4 Final resolve: " << resToString(res) << "/" << ret.size() << endl);
+        LOG(prefix << context.qname << ": Step4 loop detected as visited this child name already, fallback to no QM" << endl);
+        res = doResolveNoQNameMinimization(beenthere, context, depth + 1);
+        LOG(prefix << context.qname << ": Step4 Final resolve: " << resToString(res) << "/" << context.records.size() << endl);
         return res;
       }
 
       // Step 4
-      LOG(prefix << qname << ": Step4 Resolve A for child " << child << endl);
+      LOG(prefix << context.qname << ": Step4 Resolve A for child " << child << endl);
       bool oldFollowCNAME = d_followCNAME;
       d_followCNAME = false;
       retq.resize(0);
       StopAtDelegation stopAtDelegation = Stop;
-      res = doResolveNoQNameMinimization(child, QType::A, retq, depth, beenthere, context, nullptr, &stopAtDelegation);
+      Context qmProbeContext(child, QType::A, retq);
+      res = doResolveNoQNameMinimization(beenthere, qmProbeContext, depth, nullptr, &stopAtDelegation);
       d_followCNAME = oldFollowCNAME;
-      LOG(prefix << qname << ": Step4 Resolve " << child << "|A result is " << RCode::to_s(res) << "/" << retq.size() << "/" << stopAtDelegation << endl);
+      LOG(prefix << context.qname << ": Step4 Resolve " << child << "|A result is " << RCode::to_s(res) << "/" << retq.size() << "/" << stopAtDelegation << endl);
       if (stopAtDelegation == Stopped) {
-        LOG(prefix << qname << ": Delegation seen, continue at step 1" << endl);
+        LOG(prefix << context.qname << ": Delegation seen, continue at step 1" << endl);
         break;
       }
 
       if (res != RCode::NoError) {
         // Case 5: unexpected answer
-        LOG(prefix << qname << ": Step5: other rcode, last effort final resolve" << endl);
+        LOG(prefix << context.qname << ": Step5: other rcode, last effort final resolve" << endl);
         setQNameMinimization(false);
         setQMFallbackMode(true);
 
         auto oldEDE = context.extendedError;
-        res = doResolveNoQNameMinimization(qname, qtype, ret, depth + 1, beenthere, context);
+        res = doResolveNoQNameMinimization(beenthere, context, depth + 1);
 
         if (res == RCode::NoError) {
           t_Counters.at(rec::Counter::qnameminfallbacksuccess)++;
@@ -1863,14 +1868,14 @@ int SyncRes::doResolve(const DNSName& qname, const QType qtype, vector<DNSRecord
           }
         }
 
-        LOG(prefix << qname << ": Step5 End resolve: " << resToString(res) << "/" << ret.size() << endl);
+        LOG(prefix << context.qname << ": Step5 End resolve: " << resToString(res) << "/" << context.records.size() << endl);
         return res;
       }
     }
   }
 
   // Should not be reached
-  LOG(prefix << qname << ": Max iterations reached, return ServFail" << endl);
+  LOG(prefix << context.qname << ": Max iterations reached, return ServFail" << endl);
   return RCode::ServFail;
 }
 
@@ -1897,20 +1902,20 @@ unsigned int SyncRes::getAdjustedRecursionBound() const
  * \param stopAtDelegation if non-nullptr and pointed-to value is Stop requests the callee to stop at a delegation, if so pointed-to value is set to Stopped
  * \return DNS RCODE or -1 (Error)
  */
-int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtype, vector<DNSRecord>& ret, unsigned int depth, set<GetBestNSAnswer>& beenthere, Context& context, bool* fromCache, StopAtDelegation* stopAtDelegation) // NOLINT(readability-function-cognitive-complexity)
+int SyncRes::doResolveNoQNameMinimization(set<GetBestNSAnswer>& beenthere, Context& context, unsigned int depth, bool* fromCache, StopAtDelegation* stopAtDelegation) // NOLINT(readability-function-cognitive-complexity)
 {
   context.extendedError.reset();
   auto prefix = getPrefix(depth);
 
-  LOG(prefix << qname << ": Wants " << (d_doDNSSEC ? "" : "NO ") << "DNSSEC processing, " << (d_requireAuthData ? "" : "NO ") << "auth data required by query for " << qtype << endl);
+  LOG(prefix << context.qname << ": Wants " << (d_doDNSSEC ? "" : "NO ") << "DNSSEC processing, " << (d_requireAuthData ? "" : "NO ") << "auth data required by query for " << context.qtype << endl);
 
   d_maxdepth = std::max(d_maxdepth, depth);
   if (s_maxdepth > 0) {
     auto bound = getAdjustedRecursionBound();
     // Use a stricter bound if throttling
     if (depth > bound || (d_outqueries > 10 && d_throttledqueries > 5 && depth > bound * 2 / 3)) {
-      string msg = "More than " + std::to_string(bound) + " (adjusted max-recursion-depth) levels of recursion needed while resolving " + qname.toLogString();
-      LOG(prefix << qname << ": " << msg << endl);
+      string msg = "More than " + std::to_string(bound) + " (adjusted max-recursion-depth) levels of recursion needed while resolving " + context.qname.toLogString();
+      LOG(prefix << context.qname << ": " << msg << endl);
       throw ImmediateServFailException(std::move(msg));
     }
   }
@@ -1922,19 +1927,19 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
 
     d_serveStale = loop == 1;
     if (d_serveStale) {
-      LOG(prefix << qname << ": Restart, with serve-stale enabled" << endl);
+      LOG(prefix << context.qname << ": Restart, with serve-stale enabled" << endl);
     }
     // This is a difficult way of expressing "this is a normal query", i.e. not getRootNS.
-    if (!d_updatingRootNS || qtype.getCode() != QType::NS || !qname.isRoot()) {
-      DNSName authname(qname);
+    if (!d_updatingRootNS || context.qtype.getCode() != QType::NS || !context.qname.isRoot()) {
+      DNSName authname(context.qname);
       const auto iter = getBestAuthZone(&authname);
 
       if (d_cacheonly) {
         if (iter != t_sstorage.domainmap->end()) {
           if (iter->second.isAuth()) {
-            LOG(prefix << qname << ": Cache only lookup for '" << qname << "|" << qtype << "', in auth zone" << endl);
-            ret.clear();
-            d_wasOutOfBand = doOOBResolve(qname, qtype, ret, depth, prefix, res);
+            LOG(prefix << context.qname << ": Cache only lookup for '" << context.qname << "|" << context.qtype << "', in auth zone" << endl);
+            context.records.clear();
+            d_wasOutOfBand = doOOBResolve(context.qname, context.qtype, context.records, depth, prefix, res);
             if (fromCache != nullptr) {
               *fromCache = d_wasOutOfBand;
             }
@@ -1961,7 +1966,7 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
       /* When we are looking for a DS, we want to the non-CNAME cache check first
          because we can actually have a DS (from the parent zone) AND a CNAME (from
          the child zone), and what we really want is the DS */
-      if (qtype != QType::DS && doCNAMECacheCheck(qname, qtype, ret, depth, prefix, res, context, wasAuthZone, wasForwardRecurse, loop == 1)) { // will reroute us if needed
+      if (context.qtype != QType::DS && doCNAMECacheCheck(context.qname, context.qtype, context.records, depth, prefix, res, context, wasAuthZone, wasForwardRecurse, loop == 1)) { // will reroute us if needed
         d_wasOutOfBand = wasAuthZone;
         // Here we have an issue. If we were prevented from going out to the network (cache-only was set, possibly because we
         // are in QM Step0) we might have a CNAME but not the corresponding target.
@@ -1978,10 +1983,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
 
         if (d_wantsRPZ && !stoppedByPolicyHit) {
           auto luaLocal = g_luaconfs.getLocal();
-          if (luaLocal->dfe.getPostPolicy(ret, d_discardedPolicies, d_appliedPolicy)) {
+          if (luaLocal->dfe.getPostPolicy(context.records, d_discardedPolicies, d_appliedPolicy)) {
             mergePolicyTags(d_policyTags, d_appliedPolicy.getTags());
             bool done = false;
-            handlePolicyHit(prefix, qname, qtype, ret, done, res, depth);
+            handlePolicyHit(prefix, context.qname, context.qtype, context.records, done, res, depth);
             if (done && fromCache != nullptr) {
               *fromCache = true;
             }
@@ -1990,7 +1995,7 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
         return res;
       }
 
-      if (doCacheCheck(qname, authname, wasForwardedOrAuthZone, wasAuthZone, wasForwardRecurse, qtype, ret, depth, prefix, res, context)) {
+      if (doCacheCheck(context.qname, authname, wasForwardedOrAuthZone, wasAuthZone, wasForwardRecurse, context.qtype, context.records, depth, prefix, res, context)) {
         // we done
         d_wasOutOfBand = wasAuthZone;
         if (fromCache != nullptr) {
@@ -1999,10 +2004,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
 
         if (d_wantsRPZ && !d_appliedPolicy.wasHit()) {
           auto luaLocal = g_luaconfs.getLocal();
-          if (luaLocal->dfe.getPostPolicy(ret, d_discardedPolicies, d_appliedPolicy)) {
+          if (luaLocal->dfe.getPostPolicy(context.records, d_discardedPolicies, d_appliedPolicy)) {
             mergePolicyTags(d_policyTags, d_appliedPolicy.getTags());
             bool done = false;
-            handlePolicyHit(prefix, qname, qtype, ret, done, res, depth);
+            handlePolicyHit(prefix, context.qname, context.qtype, context.records, done, res, depth);
           }
         }
 
@@ -2010,7 +2015,7 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
       }
 
       /* if we have not found a cached DS (or denial of), now is the time to look for a CNAME */
-      if (qtype == QType::DS && doCNAMECacheCheck(qname, qtype, ret, depth, prefix, res, context, wasAuthZone, wasForwardRecurse, loop == 1)) { // will reroute us if needed
+      if (context.qtype == QType::DS && doCNAMECacheCheck(context.qname, context.qtype, context.records, depth, prefix, res, context, wasAuthZone, wasForwardRecurse, loop == 1)) { // will reroute us if needed
         d_wasOutOfBand = wasAuthZone;
         // Here we have an issue. If we were prevented from going out to the network (cache-only was set, possibly because we
         // are in QM Step0) we might have a CNAME but not the corresponding target.
@@ -2027,10 +2032,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
 
         if (d_wantsRPZ && !stoppedByPolicyHit) {
           auto luaLocal = g_luaconfs.getLocal();
-          if (luaLocal->dfe.getPostPolicy(ret, d_discardedPolicies, d_appliedPolicy)) {
+          if (luaLocal->dfe.getPostPolicy(context.records, d_discardedPolicies, d_appliedPolicy)) {
             mergePolicyTags(d_policyTags, d_appliedPolicy.getTags());
             bool done = false;
-            handlePolicyHit(prefix, qname, qtype, ret, done, res, depth);
+            handlePolicyHit(prefix, context.qname, context.qtype, context.records, done, res, depth);
             if (done && fromCache != nullptr) {
               *fromCache = true;
             }
@@ -2051,10 +2056,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
       return res;
     }
 
-    LOG(prefix << qname << ": No cache hit for '" << qname << "|" << qtype << "', trying to find an appropriate NS record" << endl);
+    LOG(prefix << context.qname << ": No cache hit for '" << context.qname << "|" << context.qtype << "', trying to find an appropriate NS record" << endl);
 
-    DNSName subdomain(qname);
-    if (qtype == QType::DS) {
+    DNSName subdomain(context.qname);
+    if (context.qtype == QType::DS) {
       subdomain.chopOff();
     }
 
@@ -2064,10 +2069,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
     // the two retries allow getBestNSNamesFromCache&co to reprime the root
     // hints, in case they ever go missing
     for (int tries = 0; tries < 2 && nsset.empty(); ++tries) {
-      subdomain = getBestNSNamesFromCache(subdomain, qtype, nsset, &flawedNSSet, depth, prefix, beenthere); //  pass beenthere to both occasions
+      subdomain = getBestNSNamesFromCache(subdomain, context.qtype, nsset, &flawedNSSet, depth, prefix, beenthere); //  pass beenthere to both occasions
     }
 
-    res = doResolveAt(nsset, subdomain, flawedNSSet, qname, qtype, ret, depth, prefix, beenthere, context, stopAtDelegation, nullptr);
+    res = doResolveAt(nsset, subdomain, flawedNSSet, context.qname, context.qtype, context.records, depth, prefix, beenthere, context, stopAtDelegation, nullptr);
 
     if (res == -1 && s_save_parent_ns_set) {
       // It did not work out, lets check if we have a saved parent NS set
@@ -2086,8 +2091,8 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
         }
       }
       if (!fallBack.empty()) {
-        LOG(prefix << qname << ": Failure, but we have a saved parent NS set, trying that one" << endl);
-        res = doResolveAt(nsset, subdomain, flawedNSSet, qname, qtype, ret, depth, prefix, beenthere, context, stopAtDelegation, &fallBack);
+        LOG(prefix << context.qname << ": Failure, but we have a saved parent NS set, trying that one" << endl);
+        res = doResolveAt(nsset, subdomain, flawedNSSet, context.qname, context.qtype, context.records, depth, prefix, beenthere, context, stopAtDelegation, &fallBack);
         if (res == 0) {
           // It did work out
           s_savedParentNSSet.lock()->inc(subdomain);
@@ -2097,10 +2102,10 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
     /* Apply Post filtering policies */
     if (d_wantsRPZ && !d_appliedPolicy.wasHit()) {
       auto luaLocal = g_luaconfs.getLocal();
-      if (luaLocal->dfe.getPostPolicy(ret, d_discardedPolicies, d_appliedPolicy)) {
+      if (luaLocal->dfe.getPostPolicy(context.records, d_discardedPolicies, d_appliedPolicy)) {
         mergePolicyTags(d_policyTags, d_appliedPolicy.getTags());
         bool done = false;
-        handlePolicyHit(prefix, qname, qtype, ret, done, res, depth);
+        handlePolicyHit(prefix, context.qname, context.qtype, context.records, done, res, depth);
       }
     }
 
@@ -2108,7 +2113,7 @@ int SyncRes::doResolveNoQNameMinimization(const DNSName& qname, const QType qtyp
       return 0;
     }
 
-    LOG(prefix << qname << ": Failed (res=" << res << ")" << endl);
+    LOG(prefix << context.qname << ": Failed (res=" << res << ")" << endl);
     if (res >= 0) {
       break;
     }
@@ -2222,17 +2227,17 @@ vector<ComboAddress> SyncRes::getAddrs(const DNSName& qname, unsigned int depth,
     }
     if (ret.empty()) {
       // Neither A nor AAAA in the cache...
-      Context newContext1;
+      Context newContextA(qname, QType::A, cset);
       cset.clear();
       // Go out to get A's
-      if (s_doIPv4 && doResolveNoQNameMinimization(qname, QType::A, cset, depth + 1, beenthere, newContext1) == 0) { // this consults cache, OR goes out
+      if (s_doIPv4 && doResolveNoQNameMinimization(beenthere, newContextA, depth + 1) == 0) { // this consults cache, OR goes out
         collectAddresses<ARecordContent>(cset, ret);
       }
       if (s_doIPv6) { // s_doIPv6 **IMPLIES** pdns::isQueryLocalAddressFamilyEnabled(AF_INET6) returned true
         if (ret.empty()) {
           // We only go out immediately to find IPv6 records if we did not find any IPv4 ones.
-          Context newContext2;
-          if (doResolveNoQNameMinimization(qname, QType::AAAA, cset, depth + 1, beenthere, newContext2) == 0) { // this consults cache, OR goes out
+          Context newContextAAAA(qname, QType::AAAA, cset);
+          if (doResolveNoQNameMinimization(beenthere, newContextAAAA, depth + 1) == 0) { // this consults cache, OR goes out
             if (collectAddresses<AAAARecordContent>(cset, ret)) {
               seenV6 = true;
             }
@@ -2722,10 +2727,10 @@ bool SyncRes::doCNAMECacheCheck(const DNSName& qname, const QType qtype, vector<
       }
 
       set<GetBestNSAnswer> beenthere;
-      Context cnameContext;
+      Context cnameContext(newTarget, context.qtype, context.records);
       // Be aware that going out on the network might be disabled (cache-only), for example because we are in QM Step0,
       // so you can't trust that a real lookup will have been made.
-      res = doResolve(newTarget, qtype, ret, depth + 1, beenthere, cnameContext);
+      res = doResolve(beenthere, cnameContext, depth + 1);
       LOG(prefix << qname << ": Updating validation state for response to " << qname << " from " << context.state << " with the state from the DNAME/CNAME quest: " << cnameContext.state << endl);
       updateValidationState(qname, context.state, cnameContext.state, prefix);
 
@@ -3718,11 +3723,11 @@ vState SyncRes::getDSRecords(const DNSName& zone, dsset_t& dsSet, bool onlyTA, u
   std::set<GetBestNSAnswer> beenthere;
   std::vector<DNSRecord> dsrecords;
 
-  Context context;
+  Context context(zone, QType::DS, dsrecords);
 
   const bool oldCacheOnly = setCacheOnly(false);
   const bool oldQM = setQNameMinimization(!getQMFallbackMode());
-  int rcode = doResolve(zone, QType::DS, dsrecords, depth + 1, beenthere, context);
+  int rcode = doResolve(beenthere, context, depth + 1);
   setCacheOnly(oldCacheOnly);
   setQNameMinimization(oldQM);
 
@@ -3974,10 +3979,10 @@ vState SyncRes::getDNSKeys(const DNSName& signer, skeyset_t& keys, bool& servFai
   std::set<GetBestNSAnswer> beenthere;
   LOG(prefix << signer << ": Retrieving DNSKEYs" << endl);
 
-  Context context;
+  Context context(signer, QType::DNSKEY, records);
 
   const bool oldCacheOnly = setCacheOnly(false);
-  int rcode = doResolve(signer, QType::DNSKEY, records, depth + 1, beenthere, context);
+  int rcode = doResolve(beenthere, context, depth + 1);
   setCacheOnly(oldCacheOnly);
 
   if (rcode == RCode::ServFail) {
@@ -5639,8 +5644,8 @@ void SyncRes::handleNewTarget(const std::string& prefix, const DNSName& qname, c
   LOG(prefix << qname << ": Status=got a CNAME referral, starting over with " << newtarget << endl);
 
   set<GetBestNSAnswer> beenthere;
-  Context cnameContext;
-  rcode = doResolve(newtarget, qtype, ret, depth + 1, beenthere, cnameContext);
+  Context cnameContext(newtarget, qtype, ret);
+  rcode = doResolve(beenthere, cnameContext, depth + 1);
   LOG(prefix << qname << ": Updating validation state for response to " << qname << " from " << state << " with the state from the CNAME quest: " << cnameContext.state << endl);
   updateValidationState(qname, state, cnameContext.state, prefix);
 }

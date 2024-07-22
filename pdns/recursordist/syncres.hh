@@ -25,6 +25,7 @@
 #include "utility.hh"
 #include "dns.hh"
 #include "qtype.hh"
+#include <utility>
 #include <vector>
 #include <set>
 #include <unordered_set>
@@ -97,6 +98,12 @@ public:
 
   struct Context
   {
+    Context(DNSName qname_, QType qtype_, vector<DNSRecord>& records_) :
+      records(records_), qname(std::move(qname_)), qtype(qtype_)
+    {}
+    vector<DNSRecord>& records;
+    const DNSName qname;
+    const QType qtype;
     boost::optional<EDNSExtendedError> extendedError;
     vState state{vState::Indeterminate};
   };
@@ -637,8 +644,8 @@ private:
   bool doResolveAtThisIP(const std::string& prefix, const DNSName& qname, QType qtype, LWResult& lwr, boost::optional<Netmask>& ednsmask, const DNSName& auth, bool sendRDQuery, bool wasForwarded, const DNSName& nsName, const ComboAddress& remoteIP, bool doTCP, bool doDoT, bool& truncated, bool& spoofed, boost::optional<EDNSExtendedError>& extendedError, bool dontThrottle = false);
   bool processAnswer(unsigned int depth, const string& prefix, LWResult& lwr, const DNSName& qname, QType qtype, DNSName& auth, bool wasForwarded, const boost::optional<Netmask>& ednsmask, bool sendRDQuery, NsSet& nameservers, std::vector<DNSRecord>& ret, const DNSFilterEngine& dfe, bool* gotNewServers, int* rcode, vState& state, const ComboAddress& remoteIP);
 
-  int doResolve(const DNSName& qname, QType qtype, vector<DNSRecord>& ret, unsigned int depth, set<GetBestNSAnswer>& beenthere, Context& context);
-  int doResolveNoQNameMinimization(const DNSName& qname, QType qtype, vector<DNSRecord>& ret, unsigned int depth, set<GetBestNSAnswer>& beenthere, Context& context, bool* fromCache = nullptr, StopAtDelegation* stopAtDelegation = nullptr);
+  int doResolve(set<GetBestNSAnswer>& beenthere, Context& context, unsigned int depth);
+  int doResolveNoQNameMinimization(set<GetBestNSAnswer>& beenthere, Context& context, unsigned int depth, bool* fromCache = nullptr, StopAtDelegation* stopAtDelegation = nullptr);
   bool doOOBResolve(const AuthDomain& domain, const DNSName& qname, QType qtype, vector<DNSRecord>& ret, int& res);
   bool doOOBResolve(const DNSName& qname, QType qtype, vector<DNSRecord>& ret, unsigned int depth, const string& prefix, int& res);
   static bool isRecursiveForwardOrAuth(const DNSName& qname);
