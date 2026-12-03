@@ -933,9 +933,13 @@ static LWResult::Result asyncresolve(const OptLog& log, const ComboAddress& addr
           VLOG(log, "No cookie in reply from " << address.toString() << ", cookie state is Unsupported, fine" << endl);
           break;
         case CookieEntry::Support::Supported:
-          // RFC says: ignore replies not containing any cookie info, equivalent to timeout
-          VLOG(log, "No cookie in reply from " << address.toString() << ", cookie state is Supported, dropping packet as if it timed out)" << endl);
-          return LWResult::Result::Timeout;
+          if (!doTCP) {
+            // RFC says: ignore replies not containing any cookie info, equivalent to timeout
+            VLOG(log, "No cookie in reply from " << address.toString() << ", cookie state is Supported, dropping packet as if it timed out)" << endl);
+            return LWResult::Result::Spoofed;
+          }
+          VLOG(log, "No cookie in TCP reply from " << address.toString() << ", cookie state is Supported, setting to Unsupported)" << endl);
+          found->setSupport(CookieEntry::Support::Unsupported, now->tv_sec);
           break;
         }
       }

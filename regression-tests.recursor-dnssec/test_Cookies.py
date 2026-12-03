@@ -69,6 +69,8 @@ packetcache:
     def checkCookies(self, support, server="127.0.0.25"):
         confdir = os.path.join("configs", self._confdir)
         output = self.recControl(confdir, "dump-cookies", "-")
+        print("==")
+        print(output)
         for line in output.splitlines():
             tokens = line.split()
             if tokens[0] != server:
@@ -81,6 +83,8 @@ packetcache:
         confdir = os.path.join("configs", self._confdir)
         output = self.recControl(confdir, "dump-cookies", "-")
         ok = False
+        print("==")
+        print(output)
         for line in output.splitlines():
             tokens = line.split()
             if len(tokens) != 5:
@@ -102,6 +106,7 @@ packetcache:
         confdir = os.path.join("configs", self._confdir)
         # Case: rec gets a proper client and server cookie back
         self.recControl(confdir, "clear-cookies", "*")
+        self.wipeRecursorCache(confdir) # we share names with the test below
         tcp1 = self.recControl(confdir, "get tcp-outqueries")
         query = dns.message.make_query("supported.cookies.example.", "A")
         expected = dns.rrset.from_text("supported.cookies.example.", 15, dns.rdataclass.IN, "A", "127.0.0.1")
@@ -120,6 +125,18 @@ packetcache:
         self.assertRcodeEqual(res, dns.rcode.NOERROR)
         self.assertRRsetInAnswer(res, expected)
         self.checkAtLeastOneCookies("Supported")
+
+    def testAuthRepliesWithCookieAndThenNot(self):
+        confdir = os.path.join("configs", self._confdir)
+        self.wipeRecursorCache(confdir) # we share names with the test above
+        self.testAuthRepliesWithCookie()
+        # Case: rec does not get a cookie back
+        expected = dns.rrset.from_text("unsupported.cookies.example.", 15, dns.rdataclass.IN, "A", "127.0.0.1")
+        query = dns.message.make_query("unsupported.cookies.example.", "A")
+        res = self.sendUDPQuery(query)
+        self.assertRcodeEqual(res, dns.rcode.NOERROR)
+        self.assertRRsetInAnswer(res, expected)
+        self.checkAtLeastOneCookies("Unsupported")
 
     def testAuthSendsIncorrectClientCookie(self):
         confdir = os.path.join("configs", self._confdir)
@@ -252,7 +269,7 @@ class UDPResponder(DatagramProtocol):
             clientcookie = self.getCookie(request)
             if clientcookie is not None:
                 mod = bytearray(clientcookie)
-                mod[0] = 1
+                mod[0] ^= 1
                 response.use_edns(options=[self.createCookie(bytes(mod))])
             response.answer.append(answer)
 
